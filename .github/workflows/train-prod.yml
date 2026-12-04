@@ -30,7 +30,7 @@ jobs:
 
       - name: Install Azure ML CLI
         run: |
-          az extension add -n ml -y
+          az extension add -n ml --upgrade -y
 
       - name: Detect Azure ML workspace
         id: detect
@@ -47,8 +47,10 @@ jobs:
             exit 1
           fi
 
+          SUB_ID=$(az account show --query id -o tsv)
           az configure --defaults group="$RG_NAME" workspace="$WS_NAME"
 
+          echo "subscription_id=$SUB_ID" >> "$GITHUB_OUTPUT"
           echo "resource_group=$RG_NAME" >> "$GITHUB_OUTPUT"
           echo "workspace=$WS_NAME" >> "$GITHUB_OUTPUT"
 
@@ -65,44 +67,56 @@ jobs:
 
           echo "job_name=$JOB_NAME" >> "$GITHUB_OUTPUT"
 
-      - name: Stream prod training job
+      - name: Wait for prod training job completion
         run: |
-          az ml job stream --name "${{ steps.train.outputs.job_name }}"
-
-      - name: Download prod training outputs
-        id: download
-        run: |
+          SUB_ID="${{ steps.detect.outputs.subscription_id }}"
+          RG_NAME="${{ steps.detect.outputs.resource_group }}"
+          WS_NAME="${{ steps.detect.outputs.workspace }}"
           JOB_NAME="${{ steps.train.outputs.job_name }}"
-          mkdir -p downloaded-job
-          az ml job download --name "$JOB_NAME" --output-name metrics_output --download-path downloaded-job
+          JOB_URL="https://management.azure.com/subscriptions/${SUB_ID}/resourceGroups/${RG_NAME}/providers/Microsoft.MachineLearningServices/workspaces/${WS_NAME}/jobs/${JOB_NAME}?api-version=2024-04-01"
 
-          METRICS_FILE=$(find downloaded-job -name metrics.json | head -n 1)
-          if [ -z "$METRICS_FILE" ]; then
-            echo "Downloaded files:" >&2
-            find downloaded-job -maxdepth 5 -type f | sort >&2 || true
-            echo "No metrics.json found in downloaded job outputs." >&2
-            exit 1
-          fi
+          while true; do
+            STATUS=$(az rest --method get --url "$JOB_URL" --query "properties.status" -o tsv)
+            echo "Job $JOB_NAME status: $STATUS"
+            case "$STATUS" in
+              Completed)
+                break
+                ;;
+              Failed|Canceled|NotResponding)
+                echo "Azure ML job ended with status: $STATUS" >&2
+                exit 1
+                ;;
+            esac
+            sleep 15
+          done
 
-          STUDIO_URL=$(az ml job show --name "$JOB_NAME" --query services.Studio.endpoint -o tsv)
-
-          echo "metrics_file=$METRICS_FILE" >> "$GITHUB_OUTPUT"
-          echo "studio_url=$STUDIO_URL" >> "$GITHUB_OUTPUT"
-
-      - name: Extract prod metrics from output artifact
+      - name: Extract prod metrics from MLflow
         id: parse-metrics
         run: |
-          if [ ! -f "${{ steps.download.outputs.metrics_file }}" ]; then
-            echo "No metrics file found to parse." >&2
-            exit 1
-          fi
+          SUB_ID="${{ steps.detect.outputs.subscription_id }}"
+          RG_NAME="${{ steps.detect.outputs.resource_group }}"
+          WS_NAME="${{ steps.detect.outputs.workspace }}"
+          JOB_NAME="${{ steps.train.outputs.job_name }}"
 
-          ACC=$(python -c "import json; print(json.load(open(r'${{ steps.download.outputs.metrics_file }}', encoding='utf-8'))['accuracy'])")
-          AUC=$(python -c "import json; print(json.load(open(r'${{ steps.download.outputs.metrics_file }}', encoding='utf-8'))['auc'])")
+          JOB_URL="https://management.azure.com/subscriptions/${SUB_ID}/resourceGroups/${RG_NAME}/providers/Microsoft.MachineLearningServices/workspaces/${WS_NAME}/jobs/${JOB_NAME}?api-version=2024-04-01"
+          STUDIO_URL=$(az rest --method get --url "$JOB_URL" --query "properties.services.Studio.endpoint" -o tsv)
+
+          WS_URL="https://management.azure.com/subscriptions/${SUB_ID}/resourceGroups/${RG_NAME}/providers/Microsoft.MachineLearningServices/workspaces/${WS_NAME}?api-version=2024-04-01"
+          TRACKING_URI=$(az rest --method get --url "$WS_URL" --query "properties.mlFlowTrackingUri" -o tsv)
+          MLFLOW_BASE="${TRACKING_URI/#azureml:\/\//https://}"
+
+          az rest --method get \
+            --resource "https://management.azure.com" \
+            --url "${MLFLOW_BASE}/api/2.0/mlflow/runs/get?run_id=${JOB_NAME}" \
+            > mlflow_run.json
+
+          ACC=$(python3 -c "import json; d=json.load(open('mlflow_run.json')); m={x['key'].lower(): x['value'] for x in d.get('run',{}).get('data',{}).get('metrics',[])}; print(m.get('accuracy',''))")
+          AUC=$(python3 -c "import json; d=json.load(open('mlflow_run.json')); m={x['key'].lower(): x['value'] for x in d.get('run',{}).get('data',{}).get('metrics',[])}; print(m.get('auc',''))")
 
           echo "Prod accuracy: $ACC"
           echo "Prod AUC: $AUC"
 
+          echo "studio_url=$STUDIO_URL" >> "$GITHUB_OUTPUT"
           echo "prod_accuracy=$ACC" >> "$GITHUB_OUTPUT"
           echo "prod_auc=$AUC" >> "$GITHUB_OUTPUT"
 
@@ -113,7 +127,7 @@ jobs:
             const acc = '${{ steps.parse-metrics.outputs.prod_accuracy }}';
             const auc = '${{ steps.parse-metrics.outputs.prod_auc }}';
             const jobName = '${{ steps.train.outputs.job_name }}';
-            const studioUrl = '${{ steps.download.outputs.studio_url }}';
+            const studioUrl = '${{ steps.parse-metrics.outputs.studio_url }}';
 
             const prNumber = context.issue.number;
 
