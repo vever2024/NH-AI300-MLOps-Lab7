@@ -8,6 +8,7 @@ on:
     paths:
       - 'src/train-model-parameters.py'
       - 'src/job.yml'
+      - '.github/workflows/train-dev.yml'
 
 permissions:
   contents: read
@@ -46,12 +47,14 @@ jobs:
             exit 1
           fi
 
+          SUB_ID=$(az account show --query id -o tsv)
           az configure --defaults group="$RG_NAME" workspace="$WS_NAME"
 
+          echo "subscription_id=$SUB_ID" >> "$GITHUB_OUTPUT"
           echo "resource_group=$RG_NAME" >> "$GITHUB_OUTPUT"
           echo "workspace=$WS_NAME" >> "$GITHUB_OUTPUT"
 
-      - name: Run training job in dev and capture logs
+      - name: Run training job in dev and wait for completion
         id: train
         run: |
           JOB_NAME="diabetes-train-dev-${{ github.run_id }}"
@@ -60,18 +63,49 @@ jobs:
             -f src/job.yml \
             --name "$JOB_NAME" \
             --set inputs.training_data.path=azureml:diabetes-dev-folder@latest \
-            --stream | tee training_output.log
+            --query name -o tsv
 
-      - name: Extract dev metrics from logs
+          SUB_ID="${{ steps.detect.outputs.subscription_id }}"
+          RG_NAME="${{ steps.detect.outputs.resource_group }}"
+          WS_NAME="${{ steps.detect.outputs.workspace }}"
+          JOB_URL="https://management.azure.com/subscriptions/${SUB_ID}/resourceGroups/${RG_NAME}/providers/Microsoft.MachineLearningServices/workspaces/${WS_NAME}/jobs/${JOB_NAME}?api-version=2024-04-01"
+
+          while true; do
+            STATUS=$(az rest --method get --url "$JOB_URL" --query "properties.status" -o tsv)
+            echo "Job $JOB_NAME status: $STATUS"
+            case "$STATUS" in
+              Completed)
+                break
+                ;;
+              Failed|Canceled|NotResponding)
+                echo "Azure ML job ended with status: $STATUS" >&2
+                exit 1
+                ;;
+            esac
+            sleep 15
+          done
+
+          echo "job_name=$JOB_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Extract dev metrics from MLflow
         id: parse-metrics
         run: |
-          if [ ! -f training_output.log ]; then
-            echo "No training_output.log found to parse metrics." >&2
-            exit 1
-          fi
+          SUB_ID="${{ steps.detect.outputs.subscription_id }}"
+          RG_NAME="${{ steps.detect.outputs.resource_group }}"
+          WS_NAME="${{ steps.detect.outputs.workspace }}"
+          JOB_NAME="${{ steps.train.outputs.job_name }}"
 
-          ACC=$(grep -o "Accuracy: .*" training_output.log | tail -n 1 | awk '{print $2}') || true
-          AUC=$(grep -o "AUC: .*" training_output.log | tail -n 1 | awk '{print $2}') || true
+          WS_URL="https://management.azure.com/subscriptions/${SUB_ID}/resourceGroups/${RG_NAME}/providers/Microsoft.MachineLearningServices/workspaces/${WS_NAME}?api-version=2024-04-01"
+          TRACKING_URI=$(az rest --method get --url "$WS_URL" --query "properties.mlFlowTrackingUri" -o tsv)
+          MLFLOW_BASE="${TRACKING_URI/#azureml:\/\//https://}"
+
+          az rest --method get \
+            --resource "https://management.azure.com" \
+            --url "${MLFLOW_BASE}/api/2.0/mlflow/runs/get?run_id=${JOB_NAME}" \
+            > mlflow_run.json
+
+          ACC=$(python3 -c "import json; d=json.load(open('mlflow_run.json')); m={x['key'].lower(): x['value'] for x in d.get('run',{}).get('data',{}).get('metrics',[])}; print(m.get('accuracy',''))")
+          AUC=$(python3 -c "import json; d=json.load(open('mlflow_run.json')); m={x['key'].lower(): x['value'] for x in d.get('run',{}).get('data',{}).get('metrics',[])}; print(m.get('auc',''))")
 
           echo "Dev accuracy: $ACC"
           echo "Dev AUC: $AUC"
